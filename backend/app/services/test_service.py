@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.services import spaced_repetition as sr
+from app.services import spaced_repetition as sr
 from app.models.models import Attempt, Session, UserWordProgress, Word, WordExample
 from app.schemas.tests import (
     AnswerResult, AnswerSubmission, QuestionOut, RelearnQuestionOut, TestResultsOut, TestSessionOut,

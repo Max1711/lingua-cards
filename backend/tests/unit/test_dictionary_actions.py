@@ -42,7 +42,6 @@ def test_get_status_difficult():
     assert dictionary_service.get_status(p) == "difficult"
 
 
-@pytest.mark.asyncio
 async def test_apply_mark_known():
     p = _make_progress(stage=3)
     await dictionary_service.apply_action(p, "mark_known")
@@ -51,7 +50,6 @@ async def test_apply_mark_known():
     assert p.is_difficult is False
 
 
-@pytest.mark.asyncio
 async def test_apply_return_to_learning_from_known():
     p = _make_progress(stage=9, known_source="marked_known")
     await dictionary_service.apply_action(p, "return_to_learning")
@@ -60,7 +58,6 @@ async def test_apply_return_to_learning_from_known():
     assert p.marked_known_at is None
 
 
-@pytest.mark.asyncio
 async def test_apply_return_to_learning_ignores_non_known():
     p = _make_progress(stage=5)
     await dictionary_service.apply_action(p, "return_to_learning")
@@ -68,7 +65,6 @@ async def test_apply_return_to_learning_ignores_non_known():
     assert p.stage == 5
 
 
-@pytest.mark.asyncio
 async def test_apply_hide_unhide():
     p = _make_progress(stage=3)
     await dictionary_service.apply_action(p, "hide")
@@ -80,7 +76,6 @@ async def test_apply_hide_unhide():
     assert p.hidden_at is None
 
 
-@pytest.mark.asyncio
 async def test_apply_mark_difficult():
     p = _make_progress(stage=3)
     await dictionary_service.apply_action(p, "mark_difficult")

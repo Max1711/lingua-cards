@@ -1,6 +1,6 @@
 # backend/tests/unit/test_spaced_repetition.py
 from datetime import datetime, timedelta, timezone
-from backend.app.services import spaced_repetition as sr
+from app.services import spaced_repetition as sr
 
 NOW = datetime.now(timezone.utc)
 
