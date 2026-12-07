@@ -1,0 +1,166 @@
+# backend/app/models/models.py
+from datetime import datetime
+from sqlalchemy import (
+    String, Integer, Boolean, DateTime, ForeignKey, Text, UniqueConstraint, Index
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.database import Base
+from sqlalchemy import func
+
+
+class Level(Base):
+    __tablename__ = "levels"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(4), unique=True)
+    order: Mapped[int] = mapped_column(Integer, unique=True)
+
+    # СВЯЗЬ: уровень -> список слов
+    words: Mapped[list["Word"]] = relationship(back_populates="level")
+
+
+class Category(Base):
+    __tablename__ = "categories"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True)
+    slug: Mapped[str] = mapped_column(String(140), unique=True, index=True)
+
+    # СВЯЗЬ: категория -> список слов
+    words: Mapped[list["Word"]] = relationship(back_populates="category")
+
+
+class Word(Base):
+    __tablename__ = "words"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    word: Mapped[str] = mapped_column(String(120), index=True)
+    part_of_speech: Mapped[str] = mapped_column(String(32))
+    pos_raw: Mapped[str | None] = mapped_column(String(64))
+    level_id: Mapped[int] = mapped_column(ForeignKey("levels.id"))
+    transcription: Mapped[str | None] = mapped_column(String(160))
+    description: Mapped[str] = mapped_column(Text)
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
+    image_url: Mapped[str | None] = mapped_column(String(500))
+    audio_dict_url: Mapped[str | None] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    # СВЯЗИ: слово -> уровень, категория, примеры, медиа
+    level: Mapped["Level"] = relationship(back_populates="words")
+    category: Mapped["Category"] = relationship(back_populates="words")
+    examples: Mapped[list["WordExample"]] = relationship(
+        back_populates="word", 
+        cascade="all, delete-orphan",
+        order_by="WordExample.sort_order",  # <-- сортировка примеров
+    )
+    media: Mapped[list["WordMedia"]] = relationship(back_populates="word", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        UniqueConstraint("word", "part_of_speech", "level_id", name="uq_word_pos_level"),
+        Index("ix_words_level_status", "level_id", "status"),
+        Index("ix_words_category", "category_id"),
+    )
+
+
+class WordExample(Base):
+    __tablename__ = "word_examples"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    word_id: Mapped[int] = mapped_column(ForeignKey("words.id", ondelete="CASCADE"))
+    sentence: Mapped[str] = mapped_column(Text)
+    audio_url: Mapped[str | None] = mapped_column(String(500))
+    video_clip_id: Mapped[int | None] = mapped_column(ForeignKey("word_media.id"))
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    word: Mapped["Word"] = relationship(back_populates="examples")
+
+
+class WordMedia(Base):
+    __tablename__ = "word_media"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    word_id: Mapped[int] = mapped_column(ForeignKey("words.id", ondelete="CASCADE"))
+    type: Mapped[str] = mapped_column(String(10))
+    source: Mapped[str] = mapped_column(String(16))
+    source_url: Mapped[str] = mapped_column(String(500))
+    start_sec: Mapped[float | None]
+    end_sec: Mapped[float | None]
+    subtitle_text: Mapped[str | None] = mapped_column(Text)
+
+    # СВЯЗЬ: медиа -> слово
+    word: Mapped["Word"] = relationship(back_populates="media")
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(16), default="student")   # student/admin
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    main_level_id: Mapped[int | None] = mapped_column(ForeignKey("levels.id"))
+    expansion_policy: Mapped[str] = mapped_column(String(10), default="next")  # next/prev/mixed/stop
+    settings: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # settings: {daily_new_limit, session_size, autoplay, show_translations,
+    #            channels:{push,email}, quiet_hours:{from,to}}
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime)  # soft delete 30 дней (п.18.2)
+    last_reminder_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class UserWordProgress(Base):
+    __tablename__ = "user_word_progress"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    word_id: Mapped[int] = mapped_column(ForeignKey("words.id", ondelete="CASCADE"), primary_key=True)
+    stage: Mapped[int] = mapped_column(Integer, default=1)         # 1..9
+    next_review_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    is_difficult: Mapped[bool] = mapped_column(Boolean, default=False)
+    correct_count: Mapped[int] = mapped_column(Integer, default=0)
+    wrong_count: Mapped[int] = mapped_column(Integer, default=0)
+    known_source: Mapped[str | None] = mapped_column(String(16))   # learned / marked_known
+    marked_known_at: Mapped[datetime | None] = mapped_column(DateTime)
+    started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, onupdate=datetime.utcnow)
+    __table_args__ = (
+        Index("ix_progress_user_review", "user_id", "next_review_at"),  # очередь повторений
+    )
+    is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+
+class Attempt(Base):
+    __tablename__ = "attempts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    word_id: Mapped[int] = mapped_column(ForeignKey("words.id", ondelete="CASCADE"))
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"))
+    test_type: Mapped[str] = mapped_column(String(4))              # T1..T10
+    is_correct: Mapped[bool] = mapped_column(Boolean)
+    is_typo: Mapped[bool] = mapped_column(
+        Boolean, 
+        default=False, 
+        server_default="false"  # <-- ДОБАВЛЕНО
+    )  # <-- ДОБАВЛЕНО
+    score: Mapped[int | None] = mapped_column(Integer)             # для произношения (фаза 2)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (Index("ix_attempts_user_type", "user_id", "test_type"),)  # точность по типам тестов
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    endpoint: Mapped[str] = mapped_column(String(500), unique=True)
+    p256dh: Mapped[str] = mapped_column(String(500))
+    auth: Mapped[str] = mapped_column(String(200))
+    user_agent: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+class Session(Base):
+    __tablename__ = "sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    type: Mapped[str] = mapped_column(String(10))                  # learn/review/test
+    level_code: Mapped[str | None] = mapped_column(String(4))      # уровень, выбранный пользователем
+    word_ids: Mapped[list] = mapped_column(JSONB, default=list)    # слова сессии
+    started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    result: Mapped[dict | None] = mapped_column(JSONB)

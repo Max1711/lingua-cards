@@ -1,0 +1,137 @@
+from datetime import timedelta
+
+import jwt as pyjwt
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user
+from app.core import security
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.email import email_provider
+from app.models.models import User
+from app.schemas.auth import (
+    ForgotPasswordRequest, LoginRequest, RefreshRequest, RegisterRequest,
+    ResetPasswordRequest, TokenPair, UserOut, VerifyEmailRequest,
+)
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def _token_pair(user: User) -> TokenPair:
+    return TokenPair(
+        access_token=security.create_token(
+            str(user.id), "access", timedelta(minutes=settings.access_token_ttl_min)),
+        refresh_token=security.create_token(
+            str(user.id), "refresh", timedelta(days=settings.refresh_token_ttl_days)),
+    )
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
+    if body.password != body.password_confirm:
+        raise HTTPException(400, "Passwords do not match")
+    if not body.accept_terms:
+        raise HTTPException(400, "You must accept the Terms of Service and Privacy Policy")
+
+    email = body.email.lower()
+    if await db.scalar(select(User.id).where(User.email == email)):
+        raise HTTPException(409, "Email already registered")
+
+    user = User(
+        email=email,
+        password_hash=security.hash_password(body.password),
+        settings={"email_notifications": body.email_notifications},
+    )
+    db.add(user)
+    await db.commit()
+
+    token = security.create_token(str(user.id), "verify", timedelta(hours=settings.verify_token_ttl_hours))
+    link = f"{settings.frontend_url}/verify-email?token={token}"
+    
+    # Отправляем "письмо" (в консоль для локала)
+    await email_provider.send(
+        to=email,
+        subject="Подтвердите e-mail — LinguaCards",
+        html=f'<p>Перейдите по ссылке, чтобы подтвердить аккаунт:</p><p><a href="{link}">{link}</a></p>',
+    )
+    
+    # Для локальной разработки — возвращаем ссылку прямо в ответе
+    response = {"message": "Check your email and follow the verification link"}
+    if settings.environment == "local":
+        response["debug_verify_link"] = link
+        response["debug_token"] = token
+    return response
+
+
+@router.post("/verify-email", response_model=TokenPair)
+async def verify_email(body: VerifyEmailRequest, db: AsyncSession = Depends(get_db)):
+    try:
+        payload = security.decode_token(body.token, expected_type="verify")
+    except pyjwt.PyJWTError:
+        raise HTTPException(400, "Invalid or expired verification link")
+    user = await db.get(User, int(payload["sub"]))
+    if user is None:
+        raise HTTPException(404, "User not found")
+    user.is_verified = True
+    await db.commit()
+    return _token_pair(user)  # автологин после верификации (Сценарий 1, шаг 4)
+
+
+@router.post("/login", response_model=TokenPair)
+async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
+    user = await db.scalar(select(User).where(User.email == body.email.lower()))
+    if user is None or not security.verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "Wrong email or password")
+    if user.deleted_at is not None:
+        raise HTTPException(
+            403,
+            "Аккаунт находится в процессе удаления. Для восстановления напишите в поддержку."
+        )
+    if not user.is_verified:
+        raise HTTPException(403, "Email is not verified")
+    return _token_pair(user)
+
+
+@router.post("/refresh", response_model=TokenPair)
+async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)):
+    try:
+        payload = security.decode_token(body.refresh_token, expected_type="refresh")
+    except pyjwt.PyJWTError:
+        raise HTTPException(401, "Invalid refresh token")
+    user = await db.get(User, int(payload["sub"]))
+    if user is None or user.deleted_at is not None:
+        raise HTTPException(401, "User not found")
+    return _token_pair(user)
+
+
+@router.post("/forgot-password", status_code=202)
+async def forgot_password(body: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
+    user = await db.scalar(select(User).where(User.email == body.email.lower()))
+    if user is not None:  # не раскрываем существование e-mail (защита от перебора)
+        token = security.create_token(str(user.id), "reset", timedelta(hours=2))
+        link = f"{settings.frontend_url}/reset-password?token={token}"
+        await email_provider.send(
+            to=user.email, subject="Сброс пароля — LinguaCards",
+            html=f'<p>Ссылка для сброса пароля (действует 2 часа):</p><p><a href="{link}">{link}</a></p>',
+        )
+    return {"message": "If the email exists, a reset link has been sent"}
+
+
+@router.post("/reset-password", status_code=204)
+async def reset_password(body: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
+    try:
+        payload = security.decode_token(body.token, expected_type="reset")
+    except pyjwt.PyJWTError:
+        raise HTTPException(400, "Invalid or expired reset link")
+    user = await db.get(User, int(payload["sub"]))
+    if user is None:
+        raise HTTPException(404, "User not found")
+    user.password_hash = security.hash_password(body.new_password)
+    await db.commit()
+
+
+@router.get("/me", response_model=UserOut)
+async def me(user: User = Depends(get_current_user)):
+    return user
