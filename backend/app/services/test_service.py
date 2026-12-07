@@ -19,52 +19,20 @@ from app.core.time import utcnow
 
 async def generate_session_test(db: AsyncSession, session: Session) -> TestSessionOut:
     """Генерирует тест для сессии: 2 вопроса на каждое учившееся слово.
-    
-    Помеченные "знаю" (stage=9) исключаются (ТЗ п. 5.4).
+
+    Помеченные «знаю» (known_source == marked_known) исключаются (ТЗ п. 5.4).
+    Использует test_generator: на слово — 1 вопрос на распознавание +
+    1 на воспроизведение (ТЗ п. 5.4, п. 7).
     """
-    questions: list[QuestionOut] = []
-    
+    known_ids = set()
     for word_id in session.word_ids:
         progress = await db.get(UserWordProgress, (session.user_id, word_id))
-        if progress and progress.stage == 9:
-            continue  # помечено "знаю", пропускаем
-        
-        word = await db.get(Word, word_id)
-        if word is None:
-            continue
-        
-        word_dict = {
-            "id": word.id,
-            "word": word.word,
-            "description": word.description,
-            "transcription": word.transcription,
-            "image_url": word.image_url,
-            "audio_dict_url": word.audio_dict_url,
-        }
-        
-        # Дистракторы
-        desc_distractors = await distractor_service.get_description_distractors(
-            db, word.id, word.level_id, word.category_id, count=3
-        )
-        word_distractors = await distractor_service.get_word_distractors(
-            db, word.id, word.level_id, word.part_of_speech, count=3
-        )
-        
-        # Генерируем 2 вопроса разных типов
-        q1 = _generate_random_question(word_dict, desc_distractors, word_distractors, db)
-        if q1:
-            questions.append(_question_to_out(q1))
-        
-        # Второй вопрос — другого типа
-        q2 = _generate_different_type_question(
-            word_dict, desc_distractors, word_distractors, q1.type if q1 else None, db
-        )
-        if q2:
-            questions.append(_question_to_out(q2))
-    
-    # Перемешиваем вопросы
-    random.shuffle(questions)
-    
+        if progress and progress.known_source == "marked_known":
+            known_ids.add(word_id)
+
+    tg_questions = await tg.generate_session_test(db, session.word_ids, known_ids)
+    questions = [_question_to_out(q) for q in tg_questions]
+
     return TestSessionOut(
         session_id=session.id,
         questions=questions,
@@ -72,48 +40,20 @@ async def generate_session_test(db: AsyncSession, session: Session) -> TestSessi
     )
 
 
-def _generate_random_question(
-    word: dict, desc_distractors: list, word_distractors: list, db
-) -> tg.Question | None:
-    """Генерирует случайный вопрос (T1-T4, T6, T10)."""
-    question_types = [
-        lambda: tg.generate_t1(word, desc_distractors),
-        lambda: tg.generate_t2(word, word_distractors),
-        lambda: tg.generate_t3(word, word_distractors),
-        lambda: tg.generate_t4(word, word_distractors),
-        lambda: tg.generate_t6(word),
-    ]
-    
-    # T10 требует пример, добавляем отдельно
-    # ... (упрощение: пока не генерируем T10, добавим позже)
-    
-    random.shuffle(question_types)
-    for gen_func in question_types:
-        q = gen_func()
-        if q is not None:
-            return q
-    return None
+def _question_to_out(q: tg.TestQuestion) -> QuestionOut:
+    """Конвертирует внутренний TestQuestion в QuestionOut.
 
-
-def _generate_different_type_question(
-    word: dict, desc_distractors: list, word_distractors: list, exclude_type: str | None, db
-) -> tg.Question | None:
-    """Генерирует вопрос другого типа (не такого, как первый)."""
-    # Упрощение: просто генерируем ещё один случайный вопрос
-    # В продакшене нужно отслеживать типы и избегать повторов
-    return _generate_random_question(word, desc_distractors, word_distractors, db)
-
-
-def _question_to_out(q: tg.Question) -> QuestionOut:
-    """Конвертирует внутренний Question в QuestionOut (без correct_answer для фронтенда)."""
+    Правильный ответ клиенту НЕ отдаётся — проверка выполняется на сервере
+    (ТЗ п. 2: все данные проверяются на сервере; п. 7).
+    """
     return QuestionOut(
-        id=q.id,
-        type=q.type.value,
+        id=q.question_id,
+        type=q.test_type,
         word_id=q.word_id,
-        stimulus=q.stimulus,
-        correct_answer=None,  # НЕ отдаём правильный ответ!
+        stimulus=q.prompt,
+        correct_answer=None,
         options=q.options,
-        example_id=q.example_id,
+        example_id=None,
     )
 
 
@@ -162,16 +102,14 @@ async def check_answer(
 async def generate_relearn_question(
     db: AsyncSession, session: Session, word_id: int
 ) -> RelearnQuestionOut:
-    """Генерирует повторный вопрос для слова, в котором пользователь ошибся.
-    
-    Согласно Сценарию 5 ТЗ: показываем карточку снова, затем даём новый вопрос
-    (другого типа, чем был провален).
+    """Генерирует карточку + повторный вопрос для проваленного слова (ТЗ п. 5.4).
+
+    Тип вопроса не повторяет последний проваленный тип для этого слова.
     """
     word = await db.get(Word, word_id)
     if word is None or word_id not in session.word_ids:
         raise ValueError(f"Word {word_id} not found in session")
-    
-    # Получаем последнюю попытку по этому слову
+
     last_attempt = await db.scalar(
         select(Attempt)
         .where(
@@ -181,34 +119,13 @@ async def generate_relearn_question(
         )
         .order_by(Attempt.created_at.desc())
     )
-    
     failed_type = last_attempt.test_type if last_attempt else None
-    
-    word_dict = {
-        "id": word.id,
-        "word": word.word,
-        "description": word.description,
-        "transcription": word.transcription,
-        "image_url": word.image_url,
-        "audio_dict_url": word.audio_dict_url,
-    }
-    
-    desc_distractors = await distractor_service.get_description_distractors(
-        db, word.id, word.level_id, word.category_id, count=3
-    )
-    word_distractors = await distractor_service.get_word_distractors(
-        db, word.id, word.level_id, word.part_of_speech, count=3
-    )
-    
-    # Генерируем вопрос другого типа (не того, что был провален)
-    question = _generate_different_type_question(
-        word_dict, desc_distractors, word_distractors, failed_type, db
-    )
-    
-    if question is None:
-        # Фолбэк: берём любой доступный вопрос
-        question = _generate_random_question(word_dict, desc_distractors, word_distractors, db)
-    
+
+    # Генерируем пару вопросов через test_generator и берём вопрос другого типа
+    questions = await tg.generate_session_test(db, [word_id], set())
+    candidates = [q for q in questions if q.test_type != failed_type]
+    question = candidates[0] if candidates else (questions[0] if questions else None)
+
     return RelearnQuestionOut(
         word_id=word_id,
         word_data={
@@ -219,8 +136,9 @@ async def generate_relearn_question(
             "image_url": word.image_url,
             "audio_dict_url": word.audio_dict_url,
         },
-        question=_question_to_out(question),
+        question=_question_to_out(question) if question else None,
     )
+
 
 async def update_progress(
     db: AsyncSession, session: Session, word_id: int, is_correct: bool

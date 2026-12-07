@@ -88,12 +88,26 @@ class WordMedia(Base):
     word: Mapped["Word"] = relationship(back_populates="media")
 
 
+class Invitation(Base):
+    """Приглашение на регистрацию (ТЗ п. 2: регистрация только по приглашению)."""
+    __tablename__ = "invitations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    token_hash: Mapped[str] = mapped_column(String(255), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(16), default="student")   # student/admin
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active/blocked (ТЗ п. 2/10)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     main_level_id: Mapped[int | None] = mapped_column(ForeignKey("levels.id"))
     expansion_policy: Mapped[str] = mapped_column(String(10), default="next")  # next/prev/mixed/stop
