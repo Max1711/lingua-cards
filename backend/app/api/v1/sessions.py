@@ -132,9 +132,23 @@ async def submit_review_answer(
     # Загружаем слово для имени
     word = await db.get(Word, req.word_id)
 
+    # Серверная проверка ответа: клиентскому is_correct не доверяем (ТЗ п. 2, п. 7).
+    # Самопроверка «Помню / Не помню» — резервный вариант (user_answer == "self:known"/"self:forgot").
+    from app.services.test_service import _check_user_answer
+    if req.user_answer in ("self:known",):
+        is_correct = True
+    elif req.user_answer in ("self:forgot",):
+        is_correct = False
+    elif word is not None and req.user_answer:
+        is_correct, _is_typo = _check_user_answer(
+            req.test_type, req.user_answer, word.word, word.description
+        )
+    else:
+        is_correct = bool(req.is_correct)
+
     # Применяем алгоритм SR (ТЗ п. 6.1)
     now = utcnow()
-    if req.is_correct:
+    if is_correct:
         outcome = on_success(progress.stage, now)
         progress.is_difficult = False
     else:
@@ -147,8 +161,8 @@ async def submit_review_answer(
     progress.next_review_at = outcome.next_review_at
     progress.updated_at = now
 
-    # Обновляем счётчики
-    if req.is_correct:
+    # Обновляем счётчики (по серверной оценке корректности)
+    if is_correct:
         progress.correct_count = (progress.correct_count or 0) + 1
     else:
         progress.wrong_count = (progress.wrong_count or 0) + 1
@@ -158,7 +172,7 @@ async def submit_review_answer(
     return ReviewAnswerResponse(
         word_id=req.word_id,
         word=word.word if word else "",
-        is_correct=req.is_correct,
+        is_correct=is_correct,
         new_stage=outcome.new_stage,
         next_review_at=outcome.next_review_at.isoformat(),
         is_difficult=progress.is_difficult,
@@ -259,7 +273,6 @@ async def generate_review_questions(
                 prompt=q.prompt,
                 stimulus_media=q.stimulus_media,
                 options=q.options,
-                correct_answer=q.correct_answer,
                 input_mode=q.input_mode,
                 example_sentence=q.example_sentence,
             )

@@ -89,9 +89,16 @@ export interface TestQuestion {
   prompt: string
   stimulus_media: string | null
   options: string[] | null
-  correct_answer: string
+  correct_answer?: string | null
   input_mode: boolean
   example_sentence: string | null
+}
+
+export interface CheckAnswerResponse {
+  question_id: string
+  is_correct: boolean
+  correct_answer: string
+  is_typo: boolean
 }
 
 export interface GenerateTestResponse {
@@ -162,6 +169,20 @@ export const sessionApi = {
     knownWordIds: number[] = []
   ): Promise<GenerateTestResponse> =>
     (await api.post(`/sessions/${sessionId}/test`, { known_word_ids: knownWordIds })).data,
+
+  /** Серверная проверка одного ответа (ТЗ п.2, п.7): клиенту не отдаётся правильный ответ в /test */
+  checkAnswer: async (
+    sessionId: number,
+    questionId: string,
+    userAnswer: string
+  ): Promise<CheckAnswerResponse> =>
+    (
+      await api.post(`/sessions/${sessionId}/check-answer`, {
+        session_id: sessionId,
+        question_id: questionId,
+        user_answer: userAnswer,
+      })
+    ).data,
 
   submitTest: async (
     sessionId: number,

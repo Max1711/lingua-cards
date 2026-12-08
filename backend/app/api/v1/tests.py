@@ -8,6 +8,7 @@ from app.schemas.tests import (
     GenerateTestRequest, GenerateTestResponse,
     SubmitTestRequest, SubmitTestResponse,
     TestQuestionOut, WordResult,
+    CheckAnswerRequest, CheckAnswerResponse,
 )
 from app.services import test_generator
 from app.services import spaced_repetition as sr
@@ -49,13 +50,55 @@ async def generate_test(
                 prompt=q.prompt,
                 stimulus_media=q.stimulus_media,
                 options=q.options,
-                correct_answer=q.correct_answer,
                 input_mode=q.input_mode,
                 example_sentence=q.example_sentence,
             )
             for q in questions
         ],
         total_questions=len(questions),
+    )
+
+
+@router.post("/check-answer", response_model=CheckAnswerResponse)
+async def check_answer(
+    session_id: int,
+    req: CheckAnswerRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Серверная проверка одного ответа (ТЗ п. 2, п. 7).
+
+    Правильный ответ не передаётся клиенту в /test; фидбек о корректности
+    формируется на сервере. Ответ не сохраняется — попытка фиксируется
+    только при submit-test (история = атомарная запись).
+    """
+    from app.services.test_service import _check_user_answer
+
+    session = await db.get(Session, session_id)
+    if not session or session.user_id != user.id:
+        raise HTTPException(404, "Session not found")
+
+    known_ids = set()
+    questions = await test_generator.generate_session_test(
+        db, session.word_ids, known_ids
+    )
+    q = next((x for x in questions if x.question_id == req.question_id), None)
+    if q is None:
+        raise HTTPException(404, "Question not found")
+
+    from app.models.models import Word as WordModel
+    w = await db.get(WordModel, q.word_id)
+    if w is None:
+        raise HTTPException(404, "Word not found")
+
+    is_correct, is_typo = _check_user_answer(
+        q.test_type, req.user_answer or "", w.word, w.description
+    )
+    return CheckAnswerResponse(
+        question_id=req.question_id,
+        is_correct=is_correct,
+        correct_answer=q.correct_answer,
+        is_typo=is_typo,
     )
 
 

@@ -2,16 +2,33 @@ from pydantic import BaseModel, ConfigDict
 
 
 class TestQuestionOut(BaseModel):
-    """Вопрос теста для фронтенда."""
+    """Вопрос теста для фронтенда.
+
+    correct_answer намеренно не раскрывается (ТЗ п. 2, п. 7):
+    корректность проверяется на сервере.
+    """
     question_id: str
     word_id: int
     test_type: str
     prompt: str
     stimulus_media: str | None = None
     options: list[str] | None = None
-    correct_answer: str
     input_mode: bool
     example_sentence: str | None = None
+
+
+class CheckAnswerRequest(BaseModel):
+    """Мгновенная серверная проверка одного ответа (для показа фидбека)."""
+    session_id: int
+    question_id: str
+    user_answer: str
+
+
+class CheckAnswerResponse(BaseModel):
+    question_id: str
+    is_correct: bool
+    correct_answer: str
+    is_typo: bool = False
 
 
 class GenerateTestRequest(BaseModel):

@@ -7,10 +7,10 @@
 """
 from dataclasses import dataclass
 
-from sqlalchemy import select, func
+from sqlalchemy import or_, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.models import Word, UserWordProgress, Level
+from app.models.models import Word, WordCategory, UserWordProgress, Level
 
 
 @dataclass
@@ -121,7 +121,18 @@ async def _get_new_words(
     )
 
     if category_ids:
-        q = q.where(Word.category_id.in_(category_ids))
+        # many-to-many: слово подходит, если есть хотя бы одна общая категория
+        # (основная Word.category_id или связь через word_categories)
+        m2m_subq = (
+            select(WordCategory.word_id)
+            .where(WordCategory.category_id.in_(category_ids))
+        )
+        q = q.where(
+            or_(
+                Word.category_id.in_(category_ids),
+                Word.id.in_(m2m_subq),
+            )
+        )
 
     # Исключаем слова, где stage = 9 (выучено ИЛИ помечено «знаю»)
     learned_subq = (
