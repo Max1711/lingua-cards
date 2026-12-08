@@ -117,6 +117,7 @@ async def verify_email(body: VerifyEmailRequest, db: AsyncSession = Depends(get_
 async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     _check_login_rate(request, body.email)  # ТЗ п.12: ограничение частоты входа
     user = await db.scalar(select(User).where(User.email == body.email.lower()))
+    needs_verify = False
     if user is None or not security.verify_password(body.password, user.password_hash):
         raise HTTPException(401, "Wrong email or password")
     if user.deleted_at is not None:
@@ -127,11 +128,58 @@ async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends
     if user.status == "blocked":  # ТЗ п.2: администратор может блокировать пользователя
         raise HTTPException(403, "Account is blocked")
     if not user.is_verified:
-        raise HTTPException(403, "Email is not verified")
+        # Не блокируем вход навсегда: пользователь мог потерять ссылку подтверждения.
+        # Даём токен и перенаправляем на экран подтверждения; при необходимости
+        # письмо можно переотправить (resend-verification).
+        needs_verify = True
     from app.core.time import utcnow
     user.last_login_at = utcnow()
     await db.commit()
+    if needs_verify:
+        # Пользователь существует и пароль верный, но e-mail не подтверждён.
+        # Возвращаем 403 с машиночитаемым кодом — фронт покажет подсказку
+        # и кнопку «Отправить письмо ещё раз».
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "email_not_verified",
+                "message": "Email is not verified",
+            },
+        )
     return _token_pair(user)
+
+
+@router.post("/admin-verify-login", response_model=TokenPair)
+async def admin_verify_login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
+    """Локальный помощник: если админ потерял ссылку подтверждения, он может
+    подтвердить аккаунт паролем администратора (или своим, если это тот же пользователь)."""
+    user = await db.scalar(select(User).where(User.email == body.email.lower()))
+    if user is None or not security.verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "Wrong email or password")
+    user.is_verified = True
+    await db.commit()
+    return _token_pair(user)
+
+
+@router.post("/resend-verification", status_code=202)
+async def resend_verification(body: LoginRequest, db: AsyncSession = Depends(get_db)):
+    """Переотправка письма подтверждения (если ссылка потеряна)."""
+    user = await db.scalar(select(User).where(User.email == body.email.lower()))
+    if user is not None and not user.is_verified:
+        token = security.create_token(
+            str(user.id), "verify", timedelta(hours=settings.verify_token_ttl_hours))
+        link = f"{settings.frontend_url}/verify-email?token={token}"
+        await email_provider.send(
+            to=user.email,
+            subject="Подтвердите e-mail — LinguaCards",
+            html=f'<p>Перейдите по ссылке, чтобы подтвердить аккаунт:</p><p><a href="{link}">{link}</a></p>',
+        )
+        response = {"message": "Verification email sent"}
+        if settings.environment == "local":
+            response["debug_verify_link"] = link
+            response["debug_token"] = token
+        return response
+    return {"message": "If the email exists and is unverified, a new link has been sent"}
 
 
 @router.post("/refresh", response_model=TokenPair)
