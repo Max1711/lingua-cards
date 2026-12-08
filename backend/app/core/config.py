@@ -24,6 +24,13 @@ class Settings(BaseSettings):
 
     media_root: str = "data/media"
 
+    # ТЗ п.2: регистрация только по приглашению (открытая — лишь для dev/тестов)
+    allow_open_registration: bool = True
+
+    # ТЗ п.12: ограничение частоты входа (in-memory rate limiter)
+    login_rate_limit: int = 10          # максимум попыток ...
+    login_rate_window_sec: int = 60     # ... за окно в секундах на IP+email
+
     vapid_private_key: str = "x-fDptjPf--sqzn3DH6K34ObHCAzfCaLFJ_dO4touYc"
     vapid_public_key: str = "BKk4EbHz8MG5pNt2FDzirPpbjJbtRBowFn45DJX-32nwG7h4ehNgxP6R31voeGEr5qwJzSHlHcLqDBMDCtOII6A"
     vapid_subject: str = "mailto:admin@linguacards.local"

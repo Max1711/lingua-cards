@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useSessionTest, useSubmitTest } from "@/features/session/model"
+import { sessionApi } from "@/features/session/api"
 import { TestQuestion as TestQuestionComponent } from "./components/TestQuestion"
 import { AnswerSubmission } from "@/features/session/api"
 
@@ -74,6 +75,11 @@ export function SessionTestPage() {
   const progress = ((currentIndex + 1) / totalQuestions) * 100
   const isLast = currentIndex === totalQuestions - 1
 
+  const handleCheckAnswer = async (answer: string) => {
+    if (!currentQuestion) throw new Error("no question")
+    return sessionApi.checkAnswer(numericSessionId, currentQuestion.question_id, answer)
+  }
+
   const handleAnswer = (userAnswer: string, isCorrect: boolean) => {
     if (!currentQuestion) return
     const newAnswer: AnswerSubmission = {
@@ -132,6 +138,7 @@ export function SessionTestPage() {
           <TestQuestionComponent
             key={currentQuestion.question_id}
             question={currentQuestion}
+            checkAnswer={handleCheckAnswer}
             onSubmit={handleAnswer}
             onNext={handleNext}
             isLast={isLast}

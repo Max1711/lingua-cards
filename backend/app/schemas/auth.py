@@ -8,6 +8,7 @@ class RegisterRequest(BaseModel):
     password_confirm: str
     accept_terms: bool                     # обязательный чекбокс (Сценарий 1, шаг 2)
     email_notifications: bool = False      # опциональный чекбокс
+    invite_token: str | None = None        # ТЗ п.2: регистрация только по приглашению
 
 
 class LoginRequest(BaseModel):

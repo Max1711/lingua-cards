@@ -8,28 +8,50 @@ import { cn } from "@/lib/utils"
 
 interface TestQuestionProps {
   question: TestQuestionType
+  /** Серверная проверка ответа (ТЗ п.2, п.7). Обязательна: правильный ответ не отдаётся клиенту. */
+  checkAnswer?: (answer: string) => Promise<{ is_correct: boolean; correct_answer: string }>
   onSubmit: (answer: string, isCorrect: boolean) => void
   onNext: () => void
   isLast: boolean
 }
 
-export function TestQuestion({ question, onSubmit, onNext, isLast }: TestQuestionProps) {
+export function TestQuestion({ question, checkAnswer, onSubmit, onNext, isLast }: TestQuestionProps) {
   const [userAnswer, setUserAnswer] = useState("")
   const [selectedOption, setSelectedOption] = useState<string | null>(null)
   const [showResult, setShowResult] = useState(false)
   const [isCorrect, setIsCorrect] = useState(false)
+  const [serverCorrectAnswer, setServerCorrectAnswer] = useState<string | undefined>(undefined)
+  const [checking, setChecking] = useState(false)
 
-  const handleSubmit = () => {
-    if (question.input_mode) {
-      const correct = checkAnswerWithTolerance(userAnswer, question.correct_answer)
-      setIsCorrect(correct)
-      setShowResult(true)
-      onSubmit(userAnswer, correct)
-    } else {
-      const correct = selectedOption === question.correct_answer
-      setIsCorrect(correct)
-      setShowResult(true)
-      onSubmit(selectedOption || "", correct)
+  const revealedAnswer = serverCorrectAnswer ?? question.correct_answer ?? undefined
+
+  const finishCheck = (answer: string, correct: boolean, revealed: string | undefined) => {
+    setIsCorrect(correct)
+    if (revealed) setServerCorrectAnswer(revealed)
+    setShowResult(true)
+    onSubmit(answer, correct)
+  }
+
+  const handleSubmit = async () => {
+    const answer = question.input_mode ? userAnswer : selectedOption || ""
+    // Fallback для старых данных с correct_answer (локальная проверка)
+    if (!checkAnswer && question.correct_answer) {
+      const correct = question.input_mode
+        ? checkAnswerWithTolerance(answer, question.correct_answer)
+        : answer === question.correct_answer
+      finishCheck(answer, correct, question.correct_answer)
+      return
+    }
+    if (!checkAnswer) return
+    setChecking(true)
+    try {
+      const res = await checkAnswer(answer)
+      finishCheck(answer, res.is_correct, res.correct_answer)
+    } catch {
+      // Сеть недоступна — засчитываем по серверной проверке при submit-test
+      finishCheck(answer, false, undefined)
+    } finally {
+      setChecking(false)
     }
   }
 
@@ -39,13 +61,17 @@ export function TestQuestion({ question, onSubmit, onNext, isLast }: TestQuestio
     setSelectedOption(null)
     setShowResult(false)
     setIsCorrect(false)
+    setServerCorrectAnswer(undefined)
     // Переключение на следующий вопрос в родителе
     onNext()
   }
 
   const renderStimulus = () => {
     if (question.test_type === "T4") {
-      return <AudioStimulus word={question.correct_answer} prompt={question.prompt} />
+      // Для T4 слово скрыто; аудио произносит целевое слово, которое
+      // фронтенд получает из options (один из вариантов — правильный).
+      // AudioStimulus использует speechSynthesis по слову из стимула, если доступно.
+      return <AudioStimulus word={revealedAnswer ?? ""} prompt={question.prompt} />
     }
     return <p className="text-xl leading-relaxed">{question.prompt}</p>
   }
@@ -66,14 +92,14 @@ export function TestQuestion({ question, onSubmit, onNext, isLast }: TestQuestio
             value={userAnswer}
             onChange={setUserAnswer}
             disabled={showResult}
-            correctAnswer={showResult ? question.correct_answer : undefined}
+            correctAnswer={showResult ? revealedAnswer : undefined}
             isCorrect={showResult ? isCorrect : undefined}
           />
         ) : (
           <OptionsList
             options={question.options || []}
             selectedOption={selectedOption}
-            correctAnswer={question.correct_answer}
+            correctAnswer={showResult ? revealedAnswer : undefined}
             onSelect={setSelectedOption}
             showResult={showResult}
           />
@@ -97,7 +123,7 @@ export function TestQuestion({ question, onSubmit, onNext, isLast }: TestQuestio
                 {!isCorrect && (
                   <p className="mt-1 text-sm">
                     Правильный ответ:{" "}
-                    <span className="font-medium">{question.correct_answer}</span>
+                    <span className="font-medium">{revealedAnswer ?? "—"}</span>
                   </p>
                 )}
                 {question.test_type === "T10" && question.example_sentence && !isCorrect && (
@@ -115,9 +141,9 @@ export function TestQuestion({ question, onSubmit, onNext, isLast }: TestQuestio
             size="lg"
             className="min-h-[48px] w-full"
             onClick={handleSubmit}
-            disabled={question.input_mode ? !userAnswer.trim() : !selectedOption}
+            disabled={checking || (question.input_mode ? !userAnswer.trim() : !selectedOption)}
           >
-            Проверить
+            {checking ? "Проверка…" : "Проверить"}
           </Button>
         ) : (
           <Button size="lg" className="min-h-[48px] w-full" onClick={handleNext}>
@@ -138,7 +164,7 @@ function OptionsList({
 }: {
   options: string[]
   selectedOption: string | null
-  correctAnswer: string
+  correctAnswer?: string
   onSelect: (option: string) => void
   showResult: boolean
 }) {

@@ -8,6 +8,7 @@
 import random
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,16 @@ from app.models.models import Word, WordExample
 # Типы вопросов по ТЗ п. 7
 RECOGNITION_TYPES = ["T1", "T2", "T4"]   # множественный выбор
 REPRODUCTION_TYPES = ["T6", "T10"]       # ввод слова
+
+
+class QuestionType(str, Enum):
+    """Типы вопросов MVP (ТЗ п. 7)."""
+    T1_MEANING = "T1"
+    T2_WORD_BY_MEANING = "T2"
+    T3_PICTURE = "T3"
+    T4_LISTENING = "T4"
+    T6_TYPING = "T6"
+    T10_FILL_BLANK = "T10"
 
 
 @dataclass
@@ -32,6 +43,9 @@ class TestQuestion:
     correct_answer: str = ""           # правильный ответ (слово или описание)
     input_mode: bool = False           # True для T6/T10-ввод
     example_sentence: str | None = None  # для T10: полное предложение (до раскрытия)
+    type: "QuestionType | None" = None   # тип как enum (для unit-тестов)
+    stimulus: dict | None = None         # структурированный стимул
+    example_id: int | None = None        # для T10
 
 
 async def generate_session_test(
@@ -108,21 +122,21 @@ async def _generate_recognition_question(
     
     if test_type == "T1":
         # T1: слово → выбрать 1 из 4 описаний
-        return await _generate_t1(db, word, all_level_words)
+        return await _gen_db_t1(db, word, all_level_words)
     
     elif test_type == "T2":
         # T2: описание → выбрать 1 из 4 слов
-        return await _generate_t2(db, word, all_level_words)
+        return await _gen_db_t2(db, word, all_level_words)
     
     elif test_type == "T4":
         # T4: аудио → выбрать 1 из 4 слов
         # Аудио воспроизводится на фронтенде через Free Dictionary API
-        return await _generate_t4(db, word, all_level_words)
+        return await _gen_db_t4(db, word, all_level_words)
     
     return None
 
 
-async def _generate_t1(
+async def _gen_db_t1(
     db: AsyncSession,
     word: Word,
     all_level_words: list[Word],
@@ -155,7 +169,7 @@ async def _generate_t1(
     )
 
 
-async def _generate_t2(
+async def _gen_db_t2(
     db: AsyncSession,
     word: Word,
     all_level_words: list[Word],
@@ -188,7 +202,7 @@ async def _generate_t2(
     )
 
 
-async def _generate_t4(
+async def _gen_db_t4(
     db: AsyncSession,
     word: Word,
     all_level_words: list[Word],
@@ -236,16 +250,16 @@ async def _generate_reproduction_question(
     
     if test_type == "T6":
         # T6: описание → ввести слово
-        return await _generate_t6(db, word)
+        return await _gen_db_t6(db, word)
     
     elif test_type == "T10":
         # T10: пропуск в примере → ввести слово ИЛИ выбрать из 4
-        return await _generate_t10(db, word, all_level_words)
+        return await _gen_db_t10(db, word, all_level_words)
     
     return None
 
 
-async def _generate_t6(
+async def _gen_db_t6(
     db: AsyncSession,
     word: Word,
 ) -> TestQuestion | None:
@@ -264,7 +278,7 @@ async def _generate_t6(
     )
 
 
-async def _generate_t10(
+async def _gen_db_t10(
     db: AsyncSession,
     word: Word,
     all_level_words: list[Word],
@@ -285,7 +299,7 @@ async def _generate_t10(
 
     if not examples:
         # Нет примеров → fallback на T6 (ввод по описанию)
-        return await _generate_t6(db, word)
+        return await _gen_db_t6(db, word)
 
     # Берём случайный пример
     example = random.choice(examples)
@@ -376,3 +390,142 @@ def _replace_word_with_gap(sentence: str, word: str) -> str:
     escaped = re.escape(word)
     pattern = rf"\b{escaped}\b"
     return re.sub(pattern, "____", sentence, flags=re.IGNORECASE)
+
+
+# ============================================================
+# ЧИСТЫЕ (БЕЗ БД) ГЕНЕРАТОРЫ ДЛЯ UNIT-ТЕСТОВ (ТЗ п. 6, 7)
+# Принимают dict-описания слова; возвращают TestQuestion с заполненным
+# question_id вида "<тип>_<uuid4>_<word_id>" (парсится в test_service.check_answer).
+# ============================================================
+
+def _qid(test_type: str, word_id: int) -> str:
+    return f"{test_type}_{uuid.uuid4().hex}_{word_id}"
+
+
+def _shuffle_with_correct(correct: str, distractors: list[str]) -> list[str]:
+    """Перемешивает варианты; правильный ответ не дублируется дистракторами (ТЗ п. 7)."""
+    options = [correct] + [d for d in distractors if d != correct]
+    random.shuffle(options)
+    return options
+
+
+def generate_t1(word: dict, distractors: list[str]) -> TestQuestion | None:
+    """T1: Значение — слово + транскрипция → выбрать 1 из 4 определений."""
+    if not word.get("description"):
+        return None
+    options = _shuffle_with_correct(word["description"], distractors[:3])
+    prompt = f'{word["word"]} {word.get("transcription") or ""}'.strip()
+    q = TestQuestion(
+        question_id=_qid("T1", word["id"]),
+        word_id=word["id"],
+        test_type="T1",
+        prompt=prompt,
+        options=options,
+        correct_answer=word["description"],
+        input_mode=False,
+    )
+    q.type = QuestionType.T1_MEANING
+    q.stimulus = {"word": word["word"], "transcription": word.get("transcription")}
+    return q
+
+
+def generate_t2(word: dict, distractors: list[str]) -> TestQuestion | None:
+    """T2: Слово по значению — определение → выбрать 1 из 4 слов."""
+    if not word.get("description"):
+        return None
+    options = _shuffle_with_correct(word["word"], distractors[:3])
+    q = TestQuestion(
+        question_id=_qid("T2", word["id"]),
+        word_id=word["id"],
+        test_type="T2",
+        prompt=word["description"],
+        options=options,
+        correct_answer=word["word"],
+        input_mode=False,
+    )
+    q.type = QuestionType.T2_WORD_BY_MEANING
+    q.stimulus = {"description": word["description"]}
+    return q
+
+
+def generate_t3(word: dict, distractors: list[str]) -> TestQuestion | None:
+    """T3: Картинка ↔ слово. Без картинки вопрос недоступен (ТЗ п. 3.2/7)."""
+    if not word.get("image_url"):
+        return None
+    options = _shuffle_with_correct(word["word"], distractors[:3])
+    q = TestQuestion(
+        question_id=_qid("T3", word["id"]),
+        word_id=word["id"],
+        test_type="T3",
+        prompt=word["word"],
+        stimulus_media=word["image_url"],
+        options=options,
+        correct_answer=word["word"],
+        input_mode=False,
+    )
+    q.type = QuestionType.T3_PICTURE
+    q.stimulus = {"image_url": word["image_url"], "word": word["word"]}
+    return q
+
+
+def generate_t4(word: dict, distractors: list[str]) -> TestQuestion | None:
+    """T4: На слух — словарное аудио → выбрать 1 из 4 слов."""
+    options = _shuffle_with_correct(word["word"], distractors[:3])
+    return TestQuestion(
+        question_id=_qid("T4", word["id"]),
+        word_id=word["id"],
+        test_type="T4",
+        prompt="Прослушайте аудио и выберите правильное слово",
+        stimulus_media=word.get("audio_dict_url"),
+        options=options,
+        correct_answer=word["word"],
+        input_mode=False,
+    )
+
+
+def generate_t6(word: dict) -> TestQuestion | None:
+    """T6: Ввод слова по определению или аудио."""
+    if not word.get("description"):
+        return None
+    q = TestQuestion(
+        question_id=_qid("T6", word["id"]),
+        word_id=word["id"],
+        test_type="T6",
+        prompt=word["description"],
+        correct_answer=word["word"],
+        input_mode=True,
+    )
+    q.type = QuestionType.T6_TYPING
+    q.stimulus = {"description": word["description"]}
+    return q
+
+
+def generate_t10(word: dict, example: dict, distractors: list[str] | None = None) -> TestQuestion | None:
+    """T10: Пропуск в примере — ввести слово или выбрать из 4 (ТЗ п. 7)."""
+    sentence = example.get("sentence") if example else None
+    if not sentence:
+        return None
+    gap = _replace_word_with_gap(sentence, word["word"])
+    if "____" not in gap:
+        return None  # слово не встречается в примере
+    options = None
+    if distractors:
+        options = _shuffle_with_correct(word["word"], distractors[:3])
+    q = TestQuestion(
+        question_id=_qid("T10", word["id"]),
+        word_id=word["id"],
+        test_type="T10",
+        prompt=gap,
+        options=options,
+        correct_answer=word["word"],
+        input_mode=options is None,
+        example_sentence=sentence,
+    )
+    q.type = QuestionType.T10_FILL_BLANK
+    q.stimulus = {"sentence": gap}
+    q.example_id = example.get("id")
+    return q
+
+
+# Алиас для совместимости с unit-тестами
+_replace_word_with_blank = _replace_word_with_gap

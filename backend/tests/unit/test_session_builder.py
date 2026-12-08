@@ -1,4 +1,4 @@
-from app.services.session_builder import compose_session, expansion_pool_orders
+from app.services.pure_session_builder import compose_session, expansion_pool_orders
 
 
 # ---------- expansion_pool_orders ----------
