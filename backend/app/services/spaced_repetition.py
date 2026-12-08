@@ -47,6 +47,19 @@ FAIL_TRANSITIONS: dict[int, int] = {
 }
 
 
+def _intervals(settings: dict | None) -> dict[int, int]:
+    """Интервалы этапов из настроек администратора (ТЗ п.6), иначе дефолты."""
+    if settings and settings.get("stage_intervals_min"):
+        return {int(k): int(v) for k, v in settings["stage_intervals_min"].items()}
+    return STAGE_INTERVALS_MIN
+
+
+def _fail_transitions(settings: dict | None) -> dict[int, int]:
+    if settings and settings.get("failure_transitions"):
+        return {int(k): int(v) for k, v in settings["failure_transitions"].items()}
+    return FAIL_TRANSITIONS
+
+
 @dataclass(frozen=True)
 class ReviewOutcome:
     new_stage: int
@@ -54,7 +67,7 @@ class ReviewOutcome:
     relearn_needed: bool = False   # True только при ошибке на этапе 1
 
 
-def on_success(stage: int, now: datetime) -> ReviewOutcome:
+def on_success(stage: int, now: datetime, settings: dict | None = None) -> ReviewOutcome:
     """Успешное повторение → этап вверх, интервал от нового этапа."""
     if stage == 1:
         new_stage = 2                       # успех в тесте сессии → +15 минут
@@ -64,28 +77,31 @@ def on_success(stage: int, now: datetime) -> ReviewOutcome:
         new_stage = stage + 1
     return ReviewOutcome(
         new_stage=new_stage,
-        next_review_at=now + timedelta(minutes=STAGE_INTERVALS_MIN[new_stage]),
+        next_review_at=now + timedelta(minutes=_intervals(settings)[new_stage]),
     )
 
 
-def on_failure(stage: int, now: datetime) -> ReviewOutcome:
+def on_failure(stage: int, now: datetime, settings: dict | None = None) -> ReviewOutcome:
     """Ошибка → откат по таблице, повтор через интервал целевого этапа."""
-    new_stage = FAIL_TRANSITIONS[stage]
+    new_stage = _fail_transitions(settings)[stage]
     if stage == 1:
         # Этап 1: ре-обучение происходит НЕМЕДЛЕННО внутри сессии (ТЗ п. 6.1),
         # поэтому временного интервала нет — next_review_at = сейчас.
         return ReviewOutcome(new_stage=1, next_review_at=now, relearn_needed=True)
     return ReviewOutcome(
         new_stage=new_stage,
-        next_review_at=now + timedelta(minutes=STAGE_INTERVALS_MIN[new_stage]),
+        next_review_at=now + timedelta(minutes=_intervals(settings)[new_stage]),
     )
 
 
-def mark_known(now: datetime) -> ReviewOutcome:
-    """«Я знаю это слово» → этап 9, повторение через 30 дней."""
+def mark_known(now: datetime, settings: dict | None = None) -> ReviewOutcome:
+    """«Я знаю это слово» → этап 9, повторение через ~30 дней (настраиваемо)."""
+    days = KNOWN_REVIEW_DAYS
+    if settings:
+        days = int(settings.get("marked_known_days", KNOWN_REVIEW_DAYS))
     return ReviewOutcome(
         new_stage=KNOWN_STAGE,
-        next_review_at=now + timedelta(days=KNOWN_REVIEW_DAYS),
+        next_review_at=now + timedelta(days=days),
     )
 
 

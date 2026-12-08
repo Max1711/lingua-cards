@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 import jwt as pyjwt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,23 @@ from app.schemas.auth import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+# Простой in-memory rate limiter для входа (ТЗ п.12). Для одной инстансы MVP достаточно;
+# при масштабировании заменить на Redis-лимитель.
+_login_attempts: dict[str, list[float]] = {}
+
+
+def _check_login_rate(request: Request, email: str) -> None:
+    import time
+    key = f"{request.client.host if request.client else '?'}|{email.lower()}"
+    now = time.monotonic()
+    window = settings.login_rate_window_sec
+    attempts = [t for t in _login_attempts.get(key, []) if now - t < window]
+    if len(attempts) >= settings.login_rate_limit:
+        raise HTTPException(429, "Too many login attempts, try again later")
+    attempts.append(now)
+    _login_attempts[key] = attempts
 
 
 def _token_pair(user: User) -> TokenPair:
@@ -36,6 +53,20 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
         raise HTTPException(400, "You must accept the Terms of Service and Privacy Policy")
 
     email = body.email.lower()
+
+    # ТЗ п.2: регистрация только по приглашению администратора.
+    # Флаг allow_open_registration оставлен для локальной разработки/тестов.
+    inv = None
+    if not settings.allow_open_registration:
+        from app.services import invitation_service
+        if not body.invite_token:
+            raise HTTPException(403, "Registration is only available by invitation")
+        inv = await invitation_service.validate_invitation_token(db, body.invite_token)
+        if inv is None:
+            raise HTTPException(400, "Invalid or expired invitation")
+        if inv.email.lower() != email:
+            raise HTTPException(400, "Invitation was issued for a different e-mail")
+
     if await db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(409, "Email already registered")
 
@@ -45,6 +76,9 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
         settings={"email_notifications": body.email_notifications},
     )
     db.add(user)
+    if inv is not None:
+        from app.services import invitation_service
+        await invitation_service.consume_invitation(db, inv)
     await db.commit()
 
     token = security.create_token(str(user.id), "verify", timedelta(hours=settings.verify_token_ttl_hours))
@@ -80,7 +114,8 @@ async def verify_email(body: VerifyEmailRequest, db: AsyncSession = Depends(get_
 
 
 @router.post("/login", response_model=TokenPair)
-async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    _check_login_rate(request, body.email)  # ТЗ п.12: ограничение частоты входа
     user = await db.scalar(select(User).where(User.email == body.email.lower()))
     if user is None or not security.verify_password(body.password, user.password_hash):
         raise HTTPException(401, "Wrong email or password")
@@ -89,8 +124,13 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
             403,
             "Аккаунт находится в процессе удаления. Для восстановления напишите в поддержку."
         )
+    if user.status == "blocked":  # ТЗ п.2: администратор может блокировать пользователя
+        raise HTTPException(403, "Account is blocked")
     if not user.is_verified:
         raise HTTPException(403, "Email is not verified")
+    from app.core.time import utcnow
+    user.last_login_at = utcnow()
+    await db.commit()
     return _token_pair(user)
 
 

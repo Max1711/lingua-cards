@@ -24,9 +24,23 @@ class Category(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
     slug: Mapped[str] = mapped_column(String(140), unique=True, index=True)
+    description: Mapped[str | None] = mapped_column(Text)  # ТЗ п.11
 
-    # СВЯЗЬ: категория -> список слов
-    words: Mapped[list["Word"]] = relationship(back_populates="category")
+    # СВЯЗЬ (ТЗ п.3.3): категория <-> слова, many-to-many через word_categories
+    words: Mapped[list["Word"]] = relationship(
+        secondary="word_categories", back_populates="categories"
+    )
+
+
+class WordCategory(Base):
+    """Связь многие-ко-многим слово/значение — категория (ТЗ п. 3.3)."""
+    __tablename__ = "word_categories"
+    word_id: Mapped[int] = mapped_column(
+        ForeignKey("words.id", ondelete="CASCADE"), primary_key=True
+    )
+    category_id: Mapped[int] = mapped_column(
+        ForeignKey("categories.id", ondelete="CASCADE"), primary_key=True
+    )
 
 
 class Word(Base):
@@ -41,12 +55,16 @@ class Word(Base):
     category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
     image_url: Mapped[str | None] = mapped_column(String(500))
     audio_dict_url: Mapped[str | None] = mapped_column(String(500))
-    status: Mapped[str] = mapped_column(String(16), default="draft")
+    status: Mapped[str] = mapped_column(String(16), default="draft")  # draft/published/archived (ТЗ п.10)
+    external_ref: Mapped[str | None] = mapped_column(String(120), index=True)  # стабильный ключ импорта (ТЗ п.3.4)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
-    # СВЯЗИ: слово -> уровень, категория, примеры, медиа
+    # СВЯЗИ: слово -> уровень, категории (m2m), примеры, медиа
     level: Mapped["Level"] = relationship(back_populates="words")
-    category: Mapped["Category"] = relationship(back_populates="words")
+    category: Mapped["Category"] = relationship()  # основная категория (исторически, nullable)
+    categories: Mapped[list["Category"]] = relationship(
+        secondary="word_categories", back_populates="words"
+    )
     examples: Mapped[list["WordExample"]] = relationship(
         back_populates="word", 
         cascade="all, delete-orphan",
@@ -130,9 +148,12 @@ class UserWordProgress(Base):
     wrong_count: Mapped[int] = mapped_column(Integer, default=0)
     known_source: Mapped[str | None] = mapped_column(String(16))   # learned / marked_known
     marked_known_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)   # ТЗ п.11
+    control_review_at: Mapped[datetime | None] = mapped_column(DateTime)  # контроль этапа 9 (ТЗ п.6.3)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, onupdate=datetime.utcnow)
     __table_args__ = (
+        UniqueConstraint("user_id", "word_id", name="uq_progress_user_word"),  # ТЗ п.11.1
         Index("ix_progress_user_review", "user_id", "next_review_at"),  # очередь повторений
     )
     is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
@@ -154,9 +175,45 @@ class Attempt(Base):
         server_default="false"  # <-- ДОБАВЛЕНО
     )  # <-- ДОБАВЛЕНО
     score: Mapped[int | None] = mapped_column(Integer)             # для произношения (фаза 2)
+    answer_payload: Mapped[dict | None] = mapped_column(JSONB)     # минимальный ответ (ТЗ п.11)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64))  # защита от дублей (ТЗ п.6.2/11)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
-    __table_args__ = (Index("ix_attempts_user_type", "user_id", "test_type"),)  # точность по типам тестов
+    __table_args__ = (
+        Index("ix_attempts_user_type", "user_id", "test_type"),  # точность по типам тестов
+        UniqueConstraint("idempotency_key", name="uq_attempt_idempotency"),
+    )
+
+class AlgorithmSettings(Base):
+    """Настраиваемые параметры алгоритма SRS (ТЗ п. 6, 10, 11)."""
+    __tablename__ = "algorithm_settings"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1, unique=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    stage_intervals_min: Mapped[dict] = mapped_column(JSONB, default=dict)      # {"2":15,...}
+    failure_transitions: Mapped[dict] = mapped_column(JSONB, default=dict)       # {"3":2,...}
+    monthly_sampling: Mapped[dict] = mapped_column(
+        JSONB, default=lambda: {"percent": 10, "min": 5, "period_days": 30}
+    )
+    daily_limits: Mapped[dict] = mapped_column(
+        JSONB, default=lambda: {"new_words": 10, "reviews": 50}
+    )
+    marked_known_days: Mapped[int] = mapped_column(Integer, default=30)          # «знаю» → контроль через N дней
+    expansion_policy: Mapped[str] = mapped_column(String(10), default="next")    # next→prev
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=datetime.utcnow)
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+
+
+DEFAULT_ALGORITHM_SETTINGS = {
+    "stage_intervals_min": {str(k): v for k, v in {
+        2: 15, 3: 120, 4: 1440, 5: 5760, 6: 10080, 7: 20160, 8: 43200, 9: 43200,
+    }.items()},
+    "failure_transitions": {"1": 1, "2": 2, "3": 2, "4": 2, "5": 3, "6": 4, "7": 5, "8": 5, "9": 5},
+    "monthly_sampling": {"percent": 10, "min": 5, "period_days": 30},
+    "daily_limits": {"new_words": 10, "reviews": 50},
+    "marked_known_days": 30,
+    "expansion_policy": "next",
+}
+
 
 class PushSubscription(Base):
     __tablename__ = "push_subscriptions"
@@ -173,8 +230,34 @@ class Session(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     type: Mapped[str] = mapped_column(String(10))                  # learn/review/test
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active/finished/abandoned (ТЗ п.5.1)
     level_code: Mapped[str | None] = mapped_column(String(4))      # уровень, выбранный пользователем
-    word_ids: Mapped[list] = mapped_column(JSONB, default=list)    # слова сессии
+    selected_category_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"))
+    requested_size: Mapped[int | None] = mapped_column(Integer)    # 5 или 10 (ТЗ п.5.1)
+    word_ids: Mapped[list] = mapped_column(JSONB, default=list)    # слова сессии (legacy)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     result: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class SessionItem(Base):
+    """Элементы сессии — отдельная таблица (ТЗ п. 11.1)."""
+    __tablename__ = "session_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"), index=True)
+    word_id: Mapped[int] = mapped_column(ForeignKey("words.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    item_status: Mapped[str] = mapped_column(String(16), default="pending")  # pending/learned/quizzed/done
+    was_marked_known: Mapped[bool] = mapped_column(Boolean, default=False)
+    test_result: Mapped[str | None] = mapped_column(String(16))    # passed / failed / retry_failed
+    from_expansion: Mapped[bool] = mapped_column(Boolean, default=False)  # добрано из др. уровня (ТЗ п.5.2)
+
+    session: Mapped["Session"] = relationship(back_populates="items")
+
+    __table_args__ = (UniqueConstraint("session_id", "word_id", name="uq_session_word"),)
+
+
+Session.items = relationship(
+    "SessionItem", back_populates="session", cascade="all, delete-orphan",
+    order_by="SessionItem.position",
+)

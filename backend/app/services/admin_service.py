@@ -1,7 +1,7 @@
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.models import Word, WordExample
+from app.models.models import Word, WordExample, WordCategory
 from app.schemas.admin import WordCreate, WordUpdate, ExampleCreate, ExampleUpdate
 
 
@@ -33,7 +33,10 @@ async def list_words(
     if level_id is not None:
         q = q.where(Word.level_id == level_id)
     if category_id is not None:
-        q = q.where(Word.category_id == category_id)
+        # ТЗ п.3.3: фильтр по связи many-to-many word_categories
+        q = q.join(WordCategory, WordCategory.word_id == Word.id).where(
+            WordCategory.category_id == category_id
+        )
     if status:
         q = q.where(Word.status == status)
 
@@ -55,6 +58,18 @@ async def update_word(db: AsyncSession, word: Word, data: WordUpdate) -> Word:
 async def delete_word(db: AsyncSession, word: Word) -> None:
     await db.delete(word)
     await db.commit()
+
+
+async def archive_word(db: AsyncSession, word: Word) -> Word:
+    """Архивирование вместо физического удаления (ТЗ п.10).
+
+    Архивное слово исключается из новых сессий (выборка требует status='published'),
+    но остаётся в истории и статистике пользователей; прогресс не трогается.
+    """
+    word.status = "archived"
+    await db.commit()
+    await db.refresh(word)
+    return word
 
 
 async def create_example(db: AsyncSession, word_id: int, data: ExampleCreate) -> WordExample:
