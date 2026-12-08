@@ -37,8 +37,25 @@ export function LoginPage() {
       const user = await login(values.email, values.password)
       // Если уровень ещё не выбран — ведём в онбординг, иначе на дашборд
       navigate(user.main_level_id == null ? "/onboarding" : "/dashboard")
-    } catch {
-      toast.error("Неверный e-mail или пароль")
+    } catch (e: unknown) {
+      const err = e as { response?: { status?: number; data?: unknown } }
+      const data = err?.response?.data as
+        | { detail?: string | { code?: string } }
+        | undefined
+      const detail = data?.detail
+      const code = typeof detail === "object" ? detail?.code : undefined
+      if (err?.response?.status === 403 && code === "email_not_verified") {
+        toast.error(
+          "E-mail не подтверждён. Проверьте письмо со ссылкой подтверждения.",
+          { duration: 8000 },
+        )
+      } else if (err?.response?.status === 403) {
+        toast.error(typeof detail === "string" ? detail : "Аккаунт заблокирован")
+      } else if (err?.response?.status === 429) {
+        toast.error("Слишком много попыток входа. Повторите позже.")
+      } else {
+        toast.error("Неверный e-mail или пароль")
+      }
     } finally {
       setIsSubmitting(false)
     }
