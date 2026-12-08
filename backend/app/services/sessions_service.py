@@ -88,7 +88,6 @@ async def create_learning_session(
 
     # Создаём сессию
     from app.models.models import Session, SessionItem
-    from app.core.time import utcnow
 
     session = Session(
         user_id=user.id,
