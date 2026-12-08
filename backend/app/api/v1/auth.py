@@ -45,6 +45,26 @@ def _token_pair(user: User) -> TokenPair:
     )
 
 
+def _verify_legacy_hash(password: str, password_hash: str) -> bool:
+    """Проверка пароля против хеша старого формата (bcrypt / pbkdf2).
+
+    Используется для прозрачного перехеширования при входе, пока в БД
+    остались записи, созданные до перехода на Argon2.
+    """
+    if not password_hash:
+        return False
+    try:
+        if password_hash.startswith("$2"):  # bcrypt
+            import bcrypt
+            return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        if password_hash.startswith("pbkdf2_"):  # hashlib-based legacy
+            from passlib.context import CryptContext
+            return CryptContext(schemes=["pbkdf2_sha256"]).verify(password, password_hash)
+    except Exception:
+        return False
+    return False
+
+
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
     if body.password != body.password_confirm:
@@ -118,8 +138,21 @@ async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends
     _check_login_rate(request, body.email)  # ТЗ п.12: ограничение частоты входа
     user = await db.scalar(select(User).where(User.email == body.email.lower()))
     needs_verify = False
-    if user is None or not security.verify_password(body.password, user.password_hash):
+    if user is None:
         raise HTTPException(401, "Wrong email or password")
+
+    password_ok = security.verify_password(body.password, user.password_hash)
+    if not password_ok and not security.is_argon2_hash(user.password_hash):
+        # Прозрачный переход со старого формата хеша (например, bcrypt) на Argon2:
+        # проверяем старым алгоритмом и при успехе перехешируем пароль.
+        password_ok = _verify_legacy_hash(body.password, user.password_hash)
+        if password_ok:
+            user.password_hash = security.hash_password(body.password)
+    if not password_ok:
+        raise HTTPException(401, "Wrong email or password")
+    if security.needs_rehash(user.password_hash):
+        user.password_hash = security.hash_password(body.password)
+
     if user.deleted_at is not None:
         raise HTTPException(
             403,
