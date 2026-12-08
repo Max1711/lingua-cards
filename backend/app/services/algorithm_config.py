@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import AlgorithmSettings, DEFAULT_ALGORITHM_SETTINGS
 
 
 async def get_algorithm_settings(db: AsyncSession) -> dict:
-    """Возвращает актуальные параметры алгоритма; при отсутствии записи — дефолты ТЗ."""
-    row = (await db.execute(select(AlgorithmSettings).where(AlgorithmSettings.id == 1))).scalar_one_or_none()
+    """Возвращает актуальные параметры алгоритма; при отсутствии записи — дефолты ТЗ.
+
+    Если таблица algorithm_settings ещё не создана (миграция не применена),
+    не роняем запрос в 500, а возвращаем дефолты ТЗ.
+    """
+    try:
+        row = (await db.execute(select(AlgorithmSettings).where(AlgorithmSettings.id == 1))).scalar_one_or_none()
+    except SQLAlchemyError:
+        await db.rollback()
+        return dict(DEFAULT_ALGORITHM_SETTINGS)
     if row is None:
         return dict(DEFAULT_ALGORITHM_SETTINGS)
     return {
