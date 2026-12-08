@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException
 
 from app.core.time import utcnow
-from app.models.models import User, Level, Category, Word, UserWordProgress, Session
+from app.models.models import (
+    User, Level, Category, Word, UserWordProgress, Session, SessionItem,
+)
 from app.schemas.sessions import (
     SessionOptionsOut,
     LevelOptionOut,
@@ -86,9 +88,7 @@ async def create_learning_session(
         from fastapi import HTTPException
         raise HTTPException(400, "Новых слов пока нет. База пополняется.")
 
-    # Создаём сессию
-    from app.models.models import Session, SessionItem
-
+    # Создаём сессию (Session/SessionItem импортированы на уровне модуля)
     session = Session(
         user_id=user.id,
         type="learn",
