@@ -150,23 +150,64 @@ async def get_review_queue(
     return queue
 
 async def get_monthly_review_words(
-    db: AsyncSession, user_id: int, limit: int = 10
+    db: AsyncSession, user_id: int, limit: int | None = None
 ) -> list[int]:
-    """Отдельная выборка для ежемесячной проверки выученных слов.
-    
-    По ТЗ п. 6.1 примечание: слова со stage=9 и известным known_source
-    попадают на случайное повторение ~раз в месяц.
+    """Контроль этапа 9 (ТЗ п. 6.3).
+
+    Выборка ~10% слов этапа 9, но не менее 5 (если доступно >= 5);
+    если доступно < 5 — проверяются все. В выборку входят и выученные
+    обычным способом (learned), и помеченные «знаю» (marked_known).
+    Дата последней контрольной проверки (control_review_at) учитывается,
+    чтобы слово не попадало в очередь повторно до следующего периода.
     """
-    cutoff =  utcnow() - timedelta(days=30)
+    from app.services.algorithm_config import get_algorithm_settings
+    algo = await get_algorithm_settings(db)
+    sampling = algo.get("monthly_sampling", {}) or {}
+    percent = float(sampling.get("percent", 10))
+    min_count = int(sampling.get("min", 5))
+    period_days = int(sampling.get("period_days", 30))
+
+    now = utcnow()
+    cutoff = now - timedelta(days=period_days)
+
     q = (
         select(UserWordProgress.word_id)
         .where(
             UserWordProgress.user_id == user_id,
             UserWordProgress.stage == 9,
-            UserWordProgress.known_source.isnot(None),
-            UserWordProgress.next_review_at <= datetime.utcnow(),
+            # ещё не назначен контроль на будущий период (не дублируем)
+            or_(
+                UserWordProgress.control_review_at.is_(None),
+                UserWordProgress.control_review_at <= cutoff,
+            ),
+            UserWordProgress.next_review_at <= now,
+            UserWordProgress.is_hidden == False,
         )
         .order_by(UserWordProgress.next_review_at.asc())
-        .limit(limit)
     )
-    return list((await db.execute(q)).scalars().all())
+    candidates = list((await db.execute(q)).scalars().all())
+
+    if not candidates:
+        return []
+
+    # 10%, но не менее 5; если доступно меньше 5 — все
+    target = max(min_count, int(round(len(candidates) * percent / 100.0)))
+    if len(candidates) < min_count:
+        target = len(candidates)
+    selected = candidates[: min(target, len(candidates))]
+
+    # Назначаем дату следующего контроля, чтобы не дублировать в этом периоде
+    if selected:
+        rows = (await db.execute(
+            select(UserWordProgress).where(
+                UserWordProgress.user_id == user_id,
+                UserWordProgress.word_id.in_(selected),
+            )
+        )).scalars().all()
+        for p in rows:
+            p.control_review_at = now + timedelta(days=period_days)
+        await db.flush()
+
+    if limit:
+        selected = selected[:limit]
+    return selected

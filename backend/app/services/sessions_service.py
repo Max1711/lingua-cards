@@ -53,6 +53,26 @@ async def create_learning_session(
     size: int = 5,
 ) -> SessionOut:
     """Создаёт сессию изучения новых слов (Сценарий 3)."""
+    # Дневной лимит новых слов (ТЗ п. 6.4): админские дефолты + личные настройки
+    from app.services.algorithm_config import get_algorithm_settings
+    algo = await get_algorithm_settings(db)
+    daily_new_limit = int((user.settings or {}).get(
+        "daily_new_limit", algo["daily_limits"].get("new_words", 10)
+    ))
+    if daily_new_limit > 0:
+        day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        started_today = (await db.execute(
+            select(func.count(Session.id)).where(
+                Session.user_id == user.id,
+                Session.type == "learn",
+                Session.started_at >= day_start,
+            )
+        )).scalar_one()
+        allowed = max(daily_new_limit - started_today, 0)
+        if allowed <= 0:
+            raise HTTPException(400, "Дневной лимит новых слов достигнут. Завтра станет доступно больше.")
+        size = min(size, allowed)
+
     comp = await build_session(
         db,
         user_id=user.id,
@@ -67,15 +87,30 @@ async def create_learning_session(
         raise HTTPException(400, "Новых слов пока нет. База пополняется.")
 
     # Создаём сессию
-    from app.models.models import Session
+    from app.models.models import Session, SessionItem
     from app.core.time import utcnow
 
     session = Session(
         user_id=user.id,
         type="learn",
         word_ids=comp.word_ids,
+        requested_size=size,          # ТЗ п.11: размер запрошенный (5/10)
+        selected_level_id=level_id,   # ТЗ п.11
+        selected_category_id=(category_ids[0] if category_ids else None),
     )
     db.add(session)
+    await db.flush()
+
+    # Элементы сессии — отдельной таблицей (ТЗ п. 11.1)
+    main_set = set(comp.word_ids[:comp.main_pool_count])
+    for pos, wid in enumerate(comp.word_ids):
+        db.add(SessionItem(
+            session_id=session.id,
+            word_id=wid,
+            position=pos,
+            item_status="pending",
+            from_expansion=wid not in main_set,  # добрано из др. уровня (ТЗ п.5.2)
+        ))
     await db.flush()
 
     # Инициализируем прогресс для новых слов

@@ -26,17 +26,24 @@ class GenerateTestResponse(BaseModel):
 
 
 class AnswerSubmission(BaseModel):
-    """Ответ на один вопрос."""
+    """Ответ на один вопрос.
+
+    Поле is_correct оставлено опциональным для обратной совместимости,
+    но сервер НЕ доверяет клиенту: корректность определяется на сервере
+    по user_answer (ТЗ п. 2, п. 7).
+    """
     question_id: str
     word_id: int
     user_answer: str
-    is_correct: bool
+    is_correct: bool | None = None
+    idempotency_key: str | None = None  # защита от дублей (ТЗ п. 6.2)
 
 
 class SubmitTestRequest(BaseModel):
     """Запрос на отправку результатов теста."""
     answers: list[AnswerSubmission]
     known_word_ids: list[int] = []
+    idempotency_key: str | None = None
 
 
 class WordResult(BaseModel):

@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
-from app.models.models import User, Session
+from app.models.models import User, Session, Attempt
 from app.schemas.tests import (
     GenerateTestRequest, GenerateTestResponse,
     SubmitTestRequest, SubmitTestResponse,
@@ -80,10 +80,43 @@ async def submit_test(
     if not session or session.user_id != user.id:
         raise HTTPException(404, "Session not found")
 
-    # Группируем ответы по word_id
+    # Идемпотентность: повторная отправка того же запроса не должна
+    # дублировать попытки и повторно менять этап (ТЗ п. 6.2, 11.1, 17).
+    from sqlalchemy import select as sa_select
+    if req.idempotency_key:
+        existing = (await db.execute(
+            sa_select(Attempt).where(Attempt.idempotency_key == req.idempotency_key).limit(1)
+        )).scalar_one_or_none()
+        if existing is not None:
+            return SubmitTestResponse(
+                total_words=0, successful_words=0, failed_words=0,
+                word_results=[], next_review_in_minutes=15,
+            )
+
+    # Серверная проверка ответов: корректность определяется по user_answer,
+    # клиентскому is_correct не доверяем (ТЗ п. 2, п. 7).
+    from app.services.test_service import _check_user_answer
+
     word_answers: dict[int, list[bool]] = {}
     for ans in req.answers:
-        word_answers.setdefault(ans.word_id, []).append(ans.is_correct)
+        w = await db.get(Word, ans.word_id)
+        if w is None:
+            continue
+        qtype = ans.question_id.split("_")[0] if ans.question_id else "T2"
+        is_correct, is_typo = _check_user_answer(qtype, ans.user_answer or "", w.word, w.description)
+        word_answers.setdefault(ans.word_id, []).append(is_correct)
+        db.add(Attempt(
+            user_id=user.id,
+            word_id=ans.word_id,
+            session_id=session.id,
+            test_type=qtype,
+            is_correct=is_correct,
+            is_typo=is_typo,
+            answer_payload={"user_answer": ans.user_answer, "question_id": ans.question_id},
+            idempotency_key=(req.idempotency_key + ":" + ans.question_id) if req.idempotency_key else ans.idempotency_key,
+            created_at=utcnow(),
+        ))
+    await db.flush()
 
     known_ids = set(req.known_word_ids)
     word_results: list[WordResult] = []
@@ -112,8 +145,8 @@ async def submit_test(
             db.add(progress)
             await db.flush()
 
-        # Определяем успех: оба вопроса верны (ТЗ п. 5.5)
-        all_correct = all(answers)
+        # Определяем успех: оба вопроса верны (ТЗ п. 5.4)
+        all_correct = all(answers) and len(answers) >= 1
 
         if all_correct:
             # Успех → этап 2, next_review_at = +15 мин (ТЗ п. 6.1)
